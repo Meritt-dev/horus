@@ -13,7 +13,7 @@ on:
 
 jobs:
   notarize:
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
       APPLE_ID: ${{ secrets.APPLE_ID }}

@@ -21,8 +21,8 @@ installer, Homebrew, npm and (optionally) cargo-binstall. Every archive carries 
 
 | Target | Runner (CI) | Notes |
 | ------ | ----------- | ----- |
-| `aarch64-apple-darwin` | `macos-14` | |
-| `x86_64-apple-darwin` | `macos-14` (cross) | macOS SDK covers both arches |
+| `aarch64-apple-darwin` | `macos-15` | |
+| `x86_64-apple-darwin` | `macos-15` (cross) | macOS SDK covers both arches |
 | `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` | static, no glibc requirement |
 | `x86_64-unknown-linux-musl` | `ubuntu-22.04` | static, no glibc requirement |
 
