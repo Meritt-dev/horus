@@ -233,6 +233,10 @@ pub struct LogQuery {
     /// Scope an aggregation to a single error signature (event_code) (HOR-215).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_code: Option<String>,
+    /// Restrict to one trace (the mapping's `trace_id_field`); ignored when the mapping has no
+    /// trace field. Pulls every log line of the request an identifier matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
@@ -322,6 +326,8 @@ pub fn build_text_must(q: &LogQuery, mapping: &ElasticsearchFieldMapping) -> Vec
             fields.push(fb.clone());
         }
         fields.push("detail".into());
+        // `context` itself covers a `flattened` mapping, whose leaves `context.*` cannot address.
+        fields.push("context".into());
         fields.push("context.*".into());
         return vec![json!({ "multi_match": { "query": text, "fields": fields, "type": "phrase", "lenient": true } })];
     }
@@ -354,6 +360,9 @@ pub fn build_search_body(q: &LogQuery, mapping: &ElasticsearchFieldMapping) -> V
         filters.push(json!({ "term": { service_term_field(mapping): service } }));
     }
     filters.extend(build_where_filters(q.where_.as_deref()));
+    if let (Some(trace_id), Some(field)) = (&q.trace_id, &mapping.trace_id_field) {
+        filters.extend(build_where_filters(Some(&[WhereClause { field: field.clone(), value: trace_id.clone() }])));
+    }
     let must = build_text_must(q, mapping);
     json!({
         "query": { "bool": { "filter": filters, "must": must } },

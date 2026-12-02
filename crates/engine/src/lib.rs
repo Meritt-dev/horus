@@ -16,6 +16,7 @@ pub mod cause_chain;
 pub mod gaps;
 pub mod detect_data_flow_cause;
 pub mod hint_matched_signal;
+pub mod identifier_logs;
 pub mod seeds;
 pub mod router;
 pub mod engine;
