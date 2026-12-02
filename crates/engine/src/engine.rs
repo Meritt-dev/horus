@@ -55,6 +55,7 @@ use crate::git_collector::{
 };
 use crate::graph::{build_graph, GraphNodeType, InvestigationGraph};
 use crate::hint_matched_signal::{select_hint_matched_signal, SignalLike};
+use crate::identifier_logs::{collect_identifier_logs, describe_log_record, extract_incident_anchors, lead_record};
 use crate::hypotheses::{generate_hypotheses, HypothesisContext};
 use crate::js;
 use crate::memory::{derive_tags, recall_similar, store_incident_memory};
@@ -1565,8 +1566,114 @@ pub async fn investigate(input: InvestigationInput, deps: EngineDeps<'_>) -> any
         }
     }
 
+    // Identifier-anchored log evidence: when the hint names concrete ids (UUID request id,
+    // numeric entity id, #order number) and optionally a timestamp, pull the exact log lines
+    // carrying them plus the rest of their trace, and quote their fields. This is the direct
+    // answer to "what did X respond for order Y at T" — far stronger than window aggregates.
+    let incident_anchors = extract_incident_anchors(&hint);
+    let mut identifier_ev_ids: Vec<String> = vec![];
+    let identifier_logs = match deps.logs {
+        Some(logs) => collect_identifier_logs(logs, &incident_anchors, input.service.clone(), Some(logs_window())).await,
+        None => None,
+    };
+    if let Some(il) = &identifier_logs {
+        for t in &il.traces {
+            let id = ev
+                .mk(
+                    EvidenceKind::Log,
+                    format!(
+                        "Trace {}: {} log line(s) from {} to {} ({}s)",
+                        t.trace_id,
+                        t.count,
+                        t.first,
+                        t.last,
+                        js::to_fixed(t.duration_ms as f64 / 1000.0, 1)
+                    ),
+                    json!({ "traceId": t.trace_id, "count": t.count, "first": t.first, "last": t.last, "durationMs": t.duration_ms, "relevanceClass": "direct", "identifierMatch": true }),
+                    EvidenceLinks::default(),
+                    Some(t.first.clone()),
+                    Some(0.96),
+                )
+                .id
+                .clone();
+            identifier_ev_ids.push(id);
+        }
+        for r in &il.records {
+            let via = if r.matched_identifiers.is_empty() {
+                " [same trace]".to_string()
+            } else {
+                format!(" [matches {}]", r.matched_identifiers.join(", "))
+            };
+            let rec = &r.record;
+            let id = ev
+                .mk(
+                    EvidenceKind::Log,
+                    format!("{}{via}", describe_log_record(rec, 900)),
+                    json!({
+                        "signature": rec.event_code,
+                        "level": rec.level.as_str(),
+                        "message": rec.message,
+                        "context": rec.context,
+                        "traceId": rec.trace_id,
+                        "matchedIdentifiers": r.matched_identifiers,
+                        "relevanceClass": "direct",
+                        "identifierMatch": true,
+                    }),
+                    EvidenceLinks::default(),
+                    Some(rec.timestamp.clone()),
+                    Some(if r.matched_identifiers.is_empty() { 0.92 } else { 0.97 }),
+                )
+                .id
+                .clone();
+            identifier_ev_ids.push(id);
+        }
+    }
+
+    // The component that logged the identifier-matched lines (e.g. `PaymentAdapter`) is observed
+    // runtime fact; a text-similarity seed for a long prose question (e.g. `status` from
+    // "(status, message, details)") is a guess. Prefer the component when it resolves to a
+    // symbol, unless the hint pinned a symbol that resolved. "Pinned" only counts when that name
+    // actually became the top seed — a camelCase word in prose (e.g. "requestId") is not one.
+    let mut identifier_reseed: Option<LogReseed> = None;
+    let top_name = top.as_ref().map(|t| t.name.to_lowercase());
+    let seed_pinned = top_name.as_ref().is_some_and(|n| {
+        seed_qualifier.as_ref().is_some_and(|q| q.symbol.to_lowercase() == *n)
+            || prefer_named.as_ref().is_some_and(|p| p.to_lowercase() == *n)
+    });
+    if let (Some(il), Some(c), false) = (&identifier_logs, code, seed_pinned) {
+        let lead = lead_record(&il.records);
+        let component = lead
+            .and_then(|l| l.record.component.clone())
+            .or_else(|| il.records.iter().find_map(|r| r.record.component.clone()));
+        if let Some(component) = component {
+            let pool: Vec<Symbol> =
+                c.search_symbols(&component, Some(5)).await.unwrap_or_default().into_iter().filter(|s| in_scope(s)).collect();
+            let comp_tokens = term_set(&[&component]);
+            let exact = rank_seeds(&pool, Some(comp_tokens.as_slice()), None, false, None, None)
+                .into_iter()
+                .map(|r| r.symbol)
+                .find(|s| s.name.to_lowercase() == component.to_lowercase());
+            if let Some(exact) = exact {
+                seeds = std::iter::once(exact.clone()).chain(seeds.into_iter().filter(|s| s.id != exact.id)).take(5).collect();
+                top = Some(exact.clone());
+                let code_label = lead.and_then(|l| l.record.event_code.clone());
+                identifier_reseed = Some(LogReseed {
+                    seeds: seeds.clone(),
+                    note: format!(
+                        "Seed resolved from the log lines matching {}: {component}{} → {}",
+                        il.matched.join(", "),
+                        code_label.as_ref().map(|c| format!(" ({c})")).unwrap_or_default(),
+                        exact.name
+                    ),
+                    component: Some(component),
+                    event_code: code_label,
+                });
+            }
+        }
+    }
+
     // HOR-216: raw error-string hint → reseed from logs.
-    let mut log_reseed: Option<LogReseed> = None;
+    let mut log_reseed: Option<LogReseed> = identifier_reseed;
     if top.is_none() && !degraded_no_source {
         log_reseed = reseed_from_logs(&hint, &input, &deps, now).await;
         if let Some(r) = &log_reseed {
@@ -2959,8 +3066,15 @@ pub async fn investigate(input: InvestigationInput, deps: EngineDeps<'_>) -> any
     let mut metric_series_checked = 0usize;
 
     if let Some(metrics) = deps.metrics {
-        let from_ms = js::date_parse(&logs_window());
-        let to_ms = now.timestamp_millis() as f64;
+        // A timestamp named in the hint pins the window to the incident (±1h) instead of the
+        // trailing log window, so unrelated week-old changes don't read as incident metrics.
+        let (from_ms, to_ms) = match incident_anchors.at {
+            Some(at) => {
+                let at_ms = at.timestamp_millis() as f64;
+                (at_ms - 3_600_000.0, (now.timestamp_millis() as f64).min(at_ms + 3_600_000.0))
+            }
+            None => (js::date_parse(&logs_window()), now.timestamp_millis() as f64),
+        };
         let opts = AnalyzeOptions {
             hint: Some(input.hint.clone()),
             from: (from_ms / 1000.0).floor(),
@@ -3647,6 +3761,30 @@ pub async fn investigate(input: InvestigationInput, deps: EngineDeps<'_>) -> any
         }
     }
 
+    // Identifier-anchored cause: the log lines the user's own identifiers point at. Ranks above
+    // window aggregates and metric anomalies — it is the observed behaviour of that request.
+    if let Some(il) = &identifier_logs {
+        if let Some(lead) = lead_record(&il.records) {
+            let trace_clause = il
+                .traces
+                .first()
+                .map(|t| format!(" (trace {}: {} line(s) over {}s)", t.trace_id, t.count, js::to_fixed(t.duration_ms as f64 / 1000.0, 1)))
+                .unwrap_or_default();
+            cause_inputs.push(cause(
+                "cause:identifier-logs",
+                format!("Logs for {}{trace_clause}: {}", il.matched.join(", "), describe_log_record(&lead.record, 360)),
+                "error-correlation",
+                identifier_ev_ids.iter().take(12).cloned().collect(),
+                if lead.record.level_value >= 50.0 { 0.75 } else { 0.6 },
+                meta(&[
+                    ("blastRadius", json!(blast_radius)),
+                    ("identifierMatch", json!(true)),
+                    ("identifiers", json!(il.matched)),
+                ]),
+            ));
+        }
+    }
+
     // HOR-453: hint-matched WARN signal.
     if let Some(logs) = deps.logs.filter(|_| seed_emitted_joins.is_empty() && !source_impact_hint && !meaningful_hint_tokens.is_empty()) {
         let text = meaningful_hint_tokens.iter().filter(|t| t.chars().count() >= 4).cloned().collect::<Vec<_>>().join(" ");
@@ -3940,6 +4078,8 @@ pub async fn investigate(input: InvestigationInput, deps: EngineDeps<'_>) -> any
     let mut seed_linked_ev_ids: HashSet<String> = direct_log_ev_ids.iter().cloned().collect();
     seed_linked_ev_ids.extend(seed_ev_id.clone());
     seed_linked_ev_ids.extend(impact_ev_id.clone());
+    // The hint's own identifiers are the strongest link there is.
+    seed_linked_ev_ids.extend(identifier_ev_ids.iter().cloned());
     if looks_performance(&hint) {
         seed_linked_ev_ids.extend(latency_metric_ev_ids.iter().cloned());
     }
@@ -4076,7 +4216,8 @@ pub async fn investigate(input: InvestigationInput, deps: EngineDeps<'_>) -> any
             "Source intelligence was unavailable — run `horus init` to enable code-aware analysis, then re-run for a full investigation.".into(),
         );
     }
-    if let (Some(o), false) = (&ownership_estimate, seed_is_low_confidence) {
+    let identifier_headline = headline_cause.as_ref().is_some_and(|c| c.id == "cause:identifier-logs");
+    if let (Some(o), false, false) = (&ownership_estimate, seed_is_low_confidence, identifier_headline) {
         if let Some(maintainer) = &o.likely_maintainer {
             next_actions.insert(
                 0,
@@ -4097,7 +4238,13 @@ pub async fn investigate(input: InvestigationInput, deps: EngineDeps<'_>) -> any
         summary,
         intent: Some(intent),
         seeds,
-        evidence: std::mem::take(&mut ev.items),
+        // Identifier-matched log lines lead the evidence list; the rest keep their order.
+        evidence: {
+            let (mut lead, rest): (Vec<Evidence>, Vec<Evidence>) =
+                std::mem::take(&mut ev.items).into_iter().partition(|e| identifier_ev_ids.contains(&e.id));
+            lead.extend(rest);
+            lead
+        },
         timeline,
         correlation,
         findings,

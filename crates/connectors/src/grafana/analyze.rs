@@ -68,6 +68,13 @@ pub fn classify_anomaly(kind: MetricKind, cmp: &BaselineComparison, opts: Option
             return Anomaly::None;
         }
     }
+    // A rate series invisible at display precision in BOTH windows ("0.000 -> 0.000 (x2.95)", or
+    // "(xinf)" from a zero baseline) is a trickle, not an anomaly — any ratio is noise.
+    if matches!(kind, MetricKind::Throughput | MetricKind::Other)
+        && cmp.baseline_avg.max(cmp.current_avg) < 0.001
+    {
+        return Anomaly::None;
+    }
     if kind == MetricKind::Latency && cmp.ratio >= spike {
         return Anomaly::LatencySpike;
     }
