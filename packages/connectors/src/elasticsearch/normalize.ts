@@ -238,6 +238,11 @@ export interface LogQuery {
    * signature (HOR-215).
    */
   eventCode?: string;
+  /**
+   * Restrict to one trace (the mapping's `traceIdField`). Ignored when the mapping has no
+   * trace field. Used to pull every log line of the request an identifier matched.
+   */
+  traceId?: string;
   limit?: number;
 }
 
@@ -344,8 +349,10 @@ export function buildTextMust(
   if (q.text === undefined) return [{ match_all: {} }];
   if (q.broadText === true) {
     const fields = [mapping.messageField, mapping.eventCodeField];
-    if (mapping.messageFallbackField !== undefined) fields.push(mapping.messageFallbackField);
-    fields.push('detail', 'context.*');
+    if (mapping.messageFallbackField !== undefined)
+      fields.push(mapping.messageFallbackField);
+    // `context` itself covers a `flattened` mapping, whose leaves `context.*` cannot address.
+    fields.push('detail', 'context', 'context.*');
     return [{ multi_match: { query: q.text, fields, type: 'phrase', lenient: true } }];
   }
   return [{ match: { [mapping.messageField]: q.text } }];
@@ -373,6 +380,11 @@ export function buildSearchBody(
   }
 
   filters.push(...buildWhereFilters(q.where));
+  if (q.traceId !== undefined && mapping.traceIdField !== undefined) {
+    filters.push(
+      ...buildWhereFilters([{ field: mapping.traceIdField, value: q.traceId }]),
+    );
+  }
 
   const mustClause = buildTextMust(q, mapping);
 
@@ -741,7 +753,10 @@ function deepRedactSecrets(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(deepRedactSecrets);
   if (value !== null && typeof value === 'object') {
     return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, deepRedactSecrets(v)]),
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [
+        k,
+        deepRedactSecrets(v),
+      ]),
     );
   }
   return value;
@@ -755,7 +770,10 @@ export function logsToEvidence(
   return records.map((r, i) => {
     const componentOrService = r.component ?? r.service ?? '';
     // Raw log messages go straight into the title — redact like the other providers do.
-    const title = redactSecrets(`[${r.level}] ${componentOrService}: ${r.message}`).slice(0, 160);
+    const title = redactSecrets(`[${r.level}] ${componentOrService}: ${r.message}`).slice(
+      0,
+      160,
+    );
 
     const relevance =
       r.level === 'fatal'

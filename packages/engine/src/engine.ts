@@ -74,6 +74,13 @@ import {
 } from './score-cause.js';
 import { detectDataFlowCauseAcross } from './detect-data-flow-cause.js';
 import { selectHintMatchedSignal } from './hint-matched-signal.js';
+import {
+  collectIdentifierLogs,
+  describeLogRecord,
+  extractIncidentAnchors,
+  leadRecord,
+  type IdentifierLogs,
+} from './identifier-logs.js';
 import { generateHypotheses } from './hypotheses.js';
 import { validateHypotheses } from './validate.js';
 import { recallSimilar, storeIncidentMemory, deriveTags } from './memory.js';
@@ -1919,11 +1926,98 @@ export async function investigate(
     }
   }
 
+  const incidentAnchors = extractIncidentAnchors(hint);
+  // Identifier-anchored log evidence: when the hint names concrete ids (UUID request id,
+  // numeric entity id, #order number) and optionally a timestamp, pull the exact log lines
+  // carrying them plus the rest of their trace, and quote their fields. This is the direct
+  // answer to "what did X respond for order Y at T" — far stronger than window aggregates.
+  const identifierEvIds: string[] = [];
+  let identifierLogs: IdentifierLogs | null = null;
+  if (deps.logs && typeof deps.logs.searchLogs === 'function') {
+    identifierLogs = await collectIdentifierLogs(deps.logs, incidentAnchors, {
+      ...(input.service !== undefined ? { service: input.service } : {}),
+      from: logWindowFrom(input.logsSince ?? input.since),
+    }).catch(() => null);
+    if (identifierLogs !== null) {
+      for (const t of identifierLogs.traces) {
+        const ev = mkEv(
+          'log',
+          `Trace ${t.traceId}: ${t.count} log line(s) from ${t.first} to ${t.last} (${(t.durationMs / 1000).toFixed(1)}s)`,
+          { ...t, relevanceClass: 'direct', identifierMatch: true },
+          {},
+          t.first,
+          0.96,
+        );
+        identifierEvIds.push(ev.id);
+      }
+      for (const r of identifierLogs.records) {
+        const via =
+          r.matchedIdentifiers.length > 0
+            ? ` [matches ${r.matchedIdentifiers.join(', ')}]`
+            : ' [same trace]';
+        const ev = mkEv(
+          'log',
+          `${describeLogRecord(r)}${via}`,
+          {
+            signature: r.eventCode ?? null,
+            level: r.level,
+            message: r.message,
+            context: r.context ?? null,
+            traceId: r.traceId ?? null,
+            matchedIdentifiers: r.matchedIdentifiers,
+            relevanceClass: 'direct',
+            identifierMatch: true,
+          },
+          {},
+          r.timestamp,
+          r.matchedIdentifiers.length > 0 ? 0.97 : 0.92,
+        );
+        identifierEvIds.push(ev.id);
+      }
+    }
+  }
+
+  // The component that logged the identifier-matched lines (e.g. `EmodaAdapter`) is observed
+  // runtime fact; a text-similarity seed for a long prose question (e.g. `status` from
+  // "(status, message, details)") is a guess. Prefer the component when it resolves to a symbol,
+  // unless the hint pinned a symbol that resolved.
+  let identifierReseed: LogReseed | null = null;
+  // "Explicitly named" only counts when that name actually resolved to the top seed — a
+  // camelCase word in prose (e.g. "requestId") is not a pinned symbol.
+  const topName = top?.name.toLowerCase();
+  const seedPinned =
+    topName !== undefined &&
+    (topName === seedQualifier?.symbol.toLowerCase() ||
+      topName === preferNamed?.toLowerCase());
+  if (identifierLogs !== null && code && !seedPinned) {
+    const lead = leadRecord(identifierLogs.records);
+    const component =
+      lead?.component ?? identifierLogs.records.find((r) => r.component)?.component;
+    if (component) {
+      const exact = rankSeeds(
+        (await code.searchSymbols(component, 5).catch(() => [])).filter(inScope),
+        [...new Set(tokenize(component))],
+      )
+        .map((r) => r.symbol)
+        .find((sym) => sym.name.toLowerCase() === component.toLowerCase());
+      if (exact) {
+        seeds = [exact, ...seeds.filter((sym) => sym.id !== exact.id)].slice(0, 5);
+        top = exact;
+        identifierReseed = {
+          seeds,
+          note: `Seed resolved from the log lines matching ${identifierLogs.matched.join(', ')}: ${component}${lead?.eventCode ? ` (${lead.eventCode})` : ''} → ${exact.name}`,
+          component,
+          ...(lead?.eventCode !== undefined ? { eventCode: lead.eventCode } : {}),
+        };
+      }
+    }
+  }
+
   // HOR-216: a raw error string (e.g. "getaddrinfo ENOTFOUND host") matches no
   // source symbol. Before giving up, search the logs for the hint (across message,
   // detail, and context.*), then back-resolve the matching log's component to a
   // source symbol and seed the investigation from there. Best-effort.
-  let logReseed: LogReseed | null = null;
+  let logReseed: LogReseed | null = identifierReseed;
   if (!top && !degradedNoSource) {
     logReseed = await reseedFromLogs(hint, input, deps);
     if (logReseed !== null) {
@@ -3507,8 +3601,16 @@ export async function investigate(
     const ac = new AbortController();
     let metricsTimerId: ReturnType<typeof setTimeout> | undefined;
     try {
-      const fromMs = new Date(logWindowFrom(input.logsSince ?? input.since)).getTime();
-      const toMs = Date.now();
+      // A timestamp named in the hint pins the window to the incident (±1h) instead of the
+      // trailing log window, so unrelated week-old changes don't read as incident metrics.
+      const atMs =
+        incidentAnchors.at !== undefined ? Date.parse(incidentAnchors.at) : NaN;
+      const fromMs = Number.isNaN(atMs)
+        ? new Date(logWindowFrom(input.logsSince ?? input.since)).getTime()
+        : atMs - 3_600_000;
+      const toMs = Number.isNaN(atMs)
+        ? Date.now()
+        : Math.min(Date.now(), atMs + 3_600_000);
       metricsTimerId = setTimeout(
         () => ac.abort(new Error('metrics timeout')),
         METRICS_TIMEOUT_MS,
@@ -4352,6 +4454,30 @@ export async function investigate(
     }
   }
 
+  // Identifier-anchored cause: the log lines the user's own identifiers point at. Ranks above
+  // window aggregates and metric anomalies — it is the observed behaviour of that request.
+  const identifierLead =
+    identifierLogs !== null ? leadRecord(identifierLogs.records) : undefined;
+  if (identifierLogs !== null && identifierLead !== undefined) {
+    const trace = identifierLogs.traces[0];
+    const traceClause =
+      trace !== undefined
+        ? ` (trace ${trace.traceId}: ${trace.count} line(s) over ${(trace.durationMs / 1000).toFixed(1)}s)`
+        : '';
+    causeInputs.push({
+      id: 'cause:identifier-logs',
+      title: `Logs for ${identifierLogs.matched.join(', ')}${traceClause}: ${describeLogRecord(identifierLead, 360)}`,
+      category: 'error-correlation',
+      sourceEvidenceIds: identifierEvIds.slice(0, 12),
+      baseScore: identifierLead.levelValue >= 50 ? 0.75 : 0.6,
+      metadata: {
+        blastRadius,
+        identifierMatch: true,
+        identifiers: identifierLogs.matched,
+      },
+    });
+  }
+
   // f-hint-matched (HOR-453): when NO error is structurally linked to the seed, the dominant
   // signal that names the symptom is often WARN-level and never becomes a candidate, so the
   // headline falls back to a speculative deployment-regression. Do ONE bounded, hint-text-scoped
@@ -4680,6 +4806,8 @@ export async function investigate(
   // top cause only headlines when nothing linked clears the bar, and is then framed honestly.
   const seedLinkedEvIds = new Set<string>([
     ...directLogEvIds,
+    // The hint's own identifiers are the strongest link there is.
+    ...identifierEvIds,
     ...(seedEv ? [seedEv.id] : []),
     ...(impactEv ? [impactEv.id] : []),
     // GAP B: for a performance hint, a latency/error-rate anomaly is the structural answer,
@@ -4872,7 +5000,11 @@ export async function investigate(
 
   // Prepend owner routing when ownership is known (HOR-40) — but not for a fuzzy
   // seed (HOR-335): routing a maintainer for a fabricated seed is false authority.
-  if (ownershipEstimate?.likelyMaintainer && !seedIsLowConfidence) {
+  if (
+    ownershipEstimate?.likelyMaintainer &&
+    !seedIsLowConfidence &&
+    headlineCause?.id !== 'cause:identifier-logs'
+  ) {
     nextActions.unshift(
       `Route to likely maintainer: ${ownershipEstimate.likelyMaintainer} (${Math.round(ownershipEstimate.maintainerShare * 100)}% of commits to ${ownershipEstimate.file ?? top?.filePath ?? 'the implicated file'})`,
     );
@@ -4889,7 +5021,14 @@ export async function investigate(
     summary,
     intent,
     seeds,
-    evidence,
+    // Identifier-matched log lines lead the evidence list; the rest keep their order.
+    evidence:
+      identifierEvIds.length > 0
+        ? [
+            ...evidence.filter((e) => identifierEvIds.includes(e.id)),
+            ...evidence.filter((e) => !identifierEvIds.includes(e.id)),
+          ]
+        : evidence,
     timeline,
     correlation,
     findings,

@@ -75,6 +75,15 @@ export function classifyAnomaly(
     if (cmp.currentAvg < floor) return 'none';
   }
 
+  // A rate series invisible at display precision in BOTH windows ("0.000 -> 0.000 (x2.95)",
+  // or "(xinf)" from a zero baseline) is a trickle, not an anomaly — any ratio is noise.
+  if (
+    (kind === 'throughput' || kind === 'other') &&
+    Math.max(cmp.baselineAvg, cmp.currentAvg) < 0.001
+  ) {
+    return 'none';
+  }
+
   if (kind === 'latency' && cmp.ratio >= spike) return 'latency-spike';
 
   if (

@@ -12,9 +12,7 @@ import type { BaselineComparison } from './series.js';
 // Helpers
 // ---------------------------------------------------------------------------
 
-function makeCmp(
-  overrides: Partial<BaselineComparison> = {},
-): BaselineComparison {
+function makeCmp(overrides: Partial<BaselineComparison> = {}): BaselineComparison {
   return {
     labels: {},
     baselineAvg: 1,
@@ -45,24 +43,55 @@ describe('classifyAnomaly', () => {
   it('suppresses a trivial zero-baseline blip (HOR-342)', () => {
     // 0 -> 24ms p95 on a no-traffic op: Infinity ratio but meaningless magnitude.
     expect(
-      classifyAnomaly('latency', makeCmp({ baselineAvg: 0, currentAvg: 0.024, ratio: Infinity })),
+      classifyAnomaly(
+        'latency',
+        makeCmp({ baselineAvg: 0, currentAvg: 0.024, ratio: Infinity }),
+      ),
     ).toBe('none');
     // 0 -> 0.03 queue depth: less than one job, not a backlog.
     expect(
-      classifyAnomaly('queue', makeCmp({ baselineAvg: 0, currentAvg: 0.03, ratio: Infinity, delta: 0.03 })),
+      classifyAnomaly(
+        'queue',
+        makeCmp({ baselineAvg: 0, currentAvg: 0.03, ratio: Infinity, delta: 0.03 }),
+      ),
     ).toBe('none');
   });
 
   it('still flags a real zero-baseline spike that clears the floor (HOR-342)', () => {
     expect(
-      classifyAnomaly('latency', makeCmp({ baselineAvg: 0, currentAvg: 2.4, ratio: Infinity })),
+      classifyAnomaly(
+        'latency',
+        makeCmp({ baselineAvg: 0, currentAvg: 2.4, ratio: Infinity }),
+      ),
     ).toBe('latency-spike');
   });
 
-  it('returns throughput-drop when kind is throughput and ratio <= drop threshold', () => {
+  it('returns none for a rate invisible at display precision in both windows', () => {
+    // "GraphQL Operation Rate 0.000 -> 0.000 (xinf)" / "(x2.95)" are trickles, not anomalies.
     expect(
-      classifyAnomaly('throughput', makeCmp({ ratio: 0.3, currentAvg: 0.3 })),
-    ).toBe('throughput-drop');
+      classifyAnomaly(
+        'throughput',
+        makeCmp({ baselineAvg: 0, currentAvg: 0.0004, ratio: Infinity }),
+      ),
+    ).toBe('none');
+    expect(
+      classifyAnomaly(
+        'other',
+        makeCmp({ baselineAvg: 0.0002, currentAvg: 0.0006, ratio: 2.95 }),
+      ),
+    ).toBe('none');
+    expect(
+      classifyAnomaly(
+        'other',
+        makeCmp({ baselineAvg: 0.002, currentAvg: 0.006, ratio: 3 }),
+      ),
+    ).toBe('change');
+  });
+
+  it('returns throughput-drop when kind is throughput and ratio <= drop threshold', () => {
+    expect(classifyAnomaly('throughput', makeCmp({ ratio: 0.3, currentAvg: 0.3 }))).toBe(
+      'throughput-drop',
+    );
   });
 
   it('does not flag throughput-drop when ratio is 0 (no baseline and no current)', () => {
@@ -87,7 +116,9 @@ describe('classifyAnomaly', () => {
   });
 
   it('returns error-rate-change when kind is error-rate and ratio >= spike', () => {
-    expect(classifyAnomaly('error-rate', makeCmp({ ratio: 3 }))).toBe('error-rate-change');
+    expect(classifyAnomaly('error-rate', makeCmp({ ratio: 3 }))).toBe(
+      'error-rate-change',
+    );
   });
 
   it('returns change when ratio >= spike for a non-specific kind', () => {
@@ -105,12 +136,14 @@ describe('classifyAnomaly', () => {
   });
 
   it('respects custom spike/drop thresholds', () => {
-    expect(
-      classifyAnomaly('latency', makeCmp({ ratio: 1.2 }), { spike: 1.1 }),
-    ).toBe('latency-spike');
+    expect(classifyAnomaly('latency', makeCmp({ ratio: 1.2 }), { spike: 1.1 })).toBe(
+      'latency-spike',
+    );
 
     expect(
-      classifyAnomaly('throughput', makeCmp({ ratio: 0.8, currentAvg: 0.8 }), { drop: 0.9 }),
+      classifyAnomaly('throughput', makeCmp({ ratio: 0.8, currentAvg: 0.8 }), {
+        drop: 0.9,
+      }),
     ).toBe('throughput-drop');
   });
 });
@@ -132,7 +165,13 @@ describe('buildFindings', () => {
     const baseline = [makeSeries([1], { route: '/api' })];
     const current = [makeSeries([5], { route: '/api' })];
 
-    const findings = buildFindings('uid1', 'HTTP p95 Latency', 'latency', baseline, current);
+    const findings = buildFindings(
+      'uid1',
+      'HTTP p95 Latency',
+      'latency',
+      baseline,
+      current,
+    );
     expect(findings[0]?.anomaly).toBe('latency-spike');
   });
 
@@ -148,7 +187,13 @@ describe('buildFindings', () => {
     const baseline = [makeSeries([1])];
     const current = [makeSeries([3])];
 
-    const findings = buildFindings('dash-xyz', 'BullMQ Queue Depth', 'queue', baseline, current);
+    const findings = buildFindings(
+      'dash-xyz',
+      'BullMQ Queue Depth',
+      'queue',
+      baseline,
+      current,
+    );
     expect(findings[0]?.dashboardUid).toBe('dash-xyz');
     expect(findings[0]?.panelTitle).toBe('BullMQ Queue Depth');
   });

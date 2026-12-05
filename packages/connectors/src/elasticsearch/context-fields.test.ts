@@ -48,7 +48,10 @@ describe('normalizeHit — context + detail (HOR-215/216)', () => {
 
   it('parses a JSON-string context blob', () => {
     const r = normalizeHit(
-      { _index: 'i', _source: { time: 't', level: 50, message: 'm', context: '{"brand_id":"abc"}' } },
+      {
+        _index: 'i',
+        _source: { time: 't', level: 50, message: 'm', context: '{"brand_id":"abc"}' },
+      },
       MERITT_FIELD_MAPPING,
     );
     expect(r.context!['brand_id']).toBe('abc');
@@ -68,7 +71,10 @@ describe('extractContextFields (HOR-215)', () => {
 
   it('skips empty values and respects the limit', () => {
     const r = normalizeHit(
-      { _index: 'i', _source: { time: 't', level: 50, message: 'm', context: { a: 1, b: '', c: 'x' } } },
+      {
+        _index: 'i',
+        _source: { time: 't', level: 50, message: 'm', context: { a: 1, b: '', c: 'x' } },
+      },
       MERITT_FIELD_MAPPING,
     );
     const fields = extractContextFields(r, 2);
@@ -84,18 +90,30 @@ describe('buildTextMust — broad search (HOR-216)', () => {
   });
 
   it('matches across message, native event code, detail, and context.* when broadText is set', () => {
-    const must = buildTextMust({ text: 'ENOTFOUND', broadText: true }, MERITT_FIELD_MAPPING);
+    const must = buildTextMust(
+      { text: 'ENOTFOUND', broadText: true },
+      MERITT_FIELD_MAPPING,
+    );
     const mm = (must[0] as Record<string, any>)['multi_match'];
     expect(mm.query).toBe('ENOTFOUND');
     expect(mm.fields).toContain('message');
     expect(mm.fields).toContain('detail');
     expect(mm.fields).toContain('context.*');
+    // A `flattened` context mapping is only searchable through its root field.
+    expect(mm.fields).toContain('context');
     expect(mm.fields).toContain('event_code');
+  });
+
+  it('filters by the mapping trace field when traceId is set', () => {
+    const body = buildSearchBody({ traceId: 't-1' }, MERITT_FIELD_MAPPING);
+    expect(JSON.stringify((body['query'] as any).bool.filter)).toContain(
+      '"trace_id.keyword":"t-1"',
+    );
   });
 
   it('flows broadText through buildSearchBody', () => {
     const body = buildSearchBody({ text: 'x', broadText: true }, MERITT_FIELD_MAPPING);
-    const must = ((body['query'] as any).bool.must)[0];
+    const must = (body['query'] as any).bool.must[0];
     expect(must.multi_match).toBeDefined();
   });
 });
